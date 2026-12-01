@@ -18,7 +18,8 @@ NOTIFIER_KAFKA_BOOTSTRAP=… NOTIFIER_KAFKA_CA_PEM=… NOTIFIER_KAFKA_USERNAME=�
 NOTIFIER_TELEGRAM_BOT_TOKEN=… NOTIFIER_TELEGRAM_CHAT_ID=… .venv/bin/event-notifier run
 ```
 
-`event-notifier init-group` pins a new group at the topic ends (no-op once the group has commits).
+`event-notifier init-group` pins a fresh group at the topic ends, leaves a fully committed group
+alone, and reports an error when only some partitions have committed offsets.
 
 Production runs come from `.github/workflows/notify.yml`, dispatched hourly at :58 UTC by the
 platform-jobs-worker job `event-notifier`; heartbeat `event-notifier` on the uptime Worker.
