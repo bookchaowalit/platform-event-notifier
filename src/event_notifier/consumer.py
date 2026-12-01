@@ -47,7 +47,7 @@ class Consumer(Protocol):
 
 
 class BrokerError(RuntimeError):
-    """The broker could not be joined or read; the message is safe for a public log."""
+    """A broker operation failed; the message is safe for a public log."""
 
 
 class SendError(RuntimeError):
@@ -170,31 +170,42 @@ class KafkaConsumer:
 
 
 def init_group(config: dict[str, Any], topics: tuple[str, ...] = TOPICS) -> list[str]:
-    """Pin a new group at the current end of each topic, so it never replays old events.
-
-    No-op when the group already has commits. Without this, `latest` would skip events
-    produced between runs until the group's first commit.
-    """
+    """Seed a fresh group at topic ends and preserve any existing offsets."""
     from confluent_kafka import Consumer as _Consumer
-    from confluent_kafka import TopicPartition
+    from confluent_kafka import KafkaException, TopicPartition
 
     consumer = _Consumer({**config, "group.id": GROUP_ID, "enable.auto.commit": False})
     try:
-        ends = []
+        partitions: list[TopicPartition] = []
         for topic in topics:
-            meta = consumer.list_topics(topic, timeout=15).topics[topic]
-            for partition in meta.partitions:
-                _low, high = consumer.get_watermark_offsets(
-                    TopicPartition(topic, partition), timeout=15
-                )
-                ends.append(TopicPartition(topic, partition, high))
-        committed = consumer.committed(
-            [TopicPartition(t.topic, t.partition) for t in ends], timeout=15
-        )
-        if any(t.offset >= 0 for t in committed):
+            meta = consumer.list_topics(topic, timeout=15).topics.get(topic)
+            if meta is None or meta.error is not None or not meta.partitions:
+                raise BrokerError("group initialisation topic lookup failed")
+            partitions.extend(TopicPartition(topic, partition) for partition in meta.partitions)
+        if not partitions:
+            raise BrokerError("group initialisation found no partitions")
+        committed = consumer.committed(partitions, timeout=15)
+        if len(committed) != len(partitions) or any(p.error is not None for p in committed):
+            raise BrokerError("group initialisation offset lookup failed")
+        has_offset = [p.offset >= 0 for p in committed]
+        if all(has_offset):
             return ["already initialised"]
-        consumer.commit(offsets=ends, asynchronous=False)
+        if any(has_offset):
+            raise BrokerError("consumer group partially initialised")
+
+        ends = []
+        for partition in partitions:
+            _low, high = consumer.get_watermark_offsets(partition, timeout=15)
+            ends.append(TopicPartition(partition.topic, partition.partition, high))
+        try:
+            seeded = consumer.commit(offsets=ends, asynchronous=False)
+        except KafkaException:
+            raise BrokerError("group initialisation commit failed") from None
+        if not seeded or len(seeded) != len(ends) or any(p.error is not None for p in seeded):
+            raise BrokerError("group initialisation commit failed")
         return [f"{t.topic}[{t.partition}]@{t.offset}" for t in ends]
+    except KafkaException:
+        raise BrokerError("group initialisation offset lookup failed") from None
     finally:
         consumer.close()
 
@@ -244,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["NOTIFIER_TELEGRAM_BOT_TOKEN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"]
         )
         consumer = KafkaConsumer(config)
+    except BrokerError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        return 1
     except KeyError as exc:
         print(json.dumps({"status": "error", "error": f"missing {exc.args[0]}"}))
         return 2
