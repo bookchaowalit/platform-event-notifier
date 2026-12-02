@@ -23,8 +23,7 @@ from typing import Any, Protocol
 
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
-from event_notifier.delivery import Enqueue, EventIdentity, identity_token, outbox_sender
-from event_notifier.delivery import SendError as SendError
+from event_notifier.delivery import Enqueue, EventIdentity, SendError, identity_token, outbox_sender
 from event_notifier.rules import render
 
 TOPICS = ("commerce.events.v1", "data.ingest.v1")
@@ -295,7 +294,9 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["NOTIFIER_IDENTITY_PRIVATE_KEY_PEM"],
             )
             enqueue = outbox_sender(
-                os.environ["NOTIFIER_GATEWAY_ORIGIN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"], token
+                os.environ["NOTIFIER_GATEWAY_ORIGIN"],
+                os.environ["NOTIFIER_TELEGRAM_CHAT_ID"],
+                token,
             )
         else:
             raise SendError("invalid NOTIFIER_DELIVERY_MODE")
