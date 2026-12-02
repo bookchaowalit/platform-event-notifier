@@ -1,9 +1,8 @@
 """Event notifier: the first ADR-0008 consumer that acts on events (SPEC-001).
 
-Reads commerce.events.v1 and data.ingest.v1 as consumer group `event-notifier`, sends one
-Telegram message per event a rule in rules.py wants, and commits each offset only after
-its message was sent (at-least-once: a crash between send and commit repeats one message).
-A send failure stops the run without committing, so the next run retries that event.
+Reads commerce.events.v1 and data.ingest.v1 as consumer group `event-notifier` and sends
+matching events to Telegram or queues them in the Communication outbox. It commits each
+offset after the selected delivery adapter acknowledges. A failure retries next run.
 
 Run by .github/workflows/notify.yml (jobs queue `event-notifier`). Public log: the result
 JSON holds counts and an error class only, never event content or broker detail.
@@ -24,6 +23,8 @@ from typing import Any, Protocol
 
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
+from event_notifier.delivery import Enqueue, EventIdentity, identity_token, outbox_sender
+from event_notifier.delivery import SendError as SendError
 from event_notifier.rules import render
 
 TOPICS = ("commerce.events.v1", "data.ingest.v1")
@@ -52,10 +53,6 @@ class BrokerError(RuntimeError):
     """A broker operation failed; the message is safe for a public log."""
 
 
-class SendError(RuntimeError):
-    """A notification was not delivered; the message is safe for a public log."""
-
-
 @dataclass
 class RunResult:
     seen: int = 0
@@ -64,12 +61,14 @@ class RunResult:
     invalid: int = 0
     status: str = "ok"
     error: str | None = None
+    enqueued: int = 0
 
 
 def run(
     consumer: Consumer,
-    send: Callable[[str], None],
+    send: Callable[[str], None] | None = None,
     *,
+    enqueue: Enqueue | None = None,
     run_seconds: float = RUN_SECONDS,
     idle_seconds: float = IDLE_SECONDS,
     join_timeout: float = JOIN_TIMEOUT_SECONDS,
@@ -79,9 +78,11 @@ def run(
 
     A broker or send failure ends the run with status "error" and the counts so far.
     """
+    if (send is None) == (enqueue is None):
+        raise ValueError("choose one notification delivery adapter")
     result = RunResult()
     try:
-        _drain(consumer, send, result, run_seconds, idle_seconds, join_timeout, clock)
+        _drain(consumer, send, enqueue, result, run_seconds, idle_seconds, join_timeout, clock)
     except (BrokerError, SendError) as exc:
         result.status, result.error = "error", str(exc)
     return result
@@ -89,7 +90,8 @@ def run(
 
 def _drain(
     consumer: Consumer,
-    send: Callable[[str], None],
+    send: Callable[[str], None] | None,
+    enqueue: Enqueue | None,
     result: RunResult,
     run_seconds: float,
     idle_seconds: float,
@@ -129,10 +131,21 @@ def _drain(
             result.invalid += 1
         elif text is None:
             result.ignored += 1
-        else:
-            send(text)  # SendError: stop before committing, retried next run
+        elif enqueue is not None:
+            enqueue(_event_identity(envelope, message), text)
+            result.enqueued += 1
+        elif send is not None:
+            send(text)
             result.notified += 1
         consumer.commit(message)
+
+
+def _event_identity(envelope: dict[str, Any], message: Message) -> EventIdentity:
+    event_id = envelope.get("id")
+    if isinstance(event_id, str) and event_id.strip():
+        return ("event", message.topic(), envelope["type"], event_id)
+    # Older envelopes without an ID can still deduplicate a retry at the same offset.
+    return ("kafka", message.topic(), message.partition(), message.offset())
 
 
 class KafkaConsumer:
@@ -271,18 +284,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init-group":
             print(json.dumps({"status": "ok", "positions": init_group(config)}))
             return 0
-        send = telegram_sender(
-            os.environ["NOTIFIER_TELEGRAM_BOT_TOKEN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"]
-        )
+        mode = os.environ.get("NOTIFIER_DELIVERY_MODE") or "telegram"
+        send, enqueue = None, None
+        if mode == "telegram":
+            send = telegram_sender(
+                os.environ["NOTIFIER_TELEGRAM_BOT_TOKEN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"]
+            )
+        elif mode == "outbox":
+            token = identity_token(
+                os.environ["NOTIFIER_IDENTITY_ORIGIN"],
+                os.environ["NOTIFIER_IDENTITY_PRIVATE_KEY_PEM"],
+            )
+            enqueue = outbox_sender(
+                os.environ["NOTIFIER_GATEWAY_ORIGIN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"], token
+            )
+        else:
+            raise SendError("invalid NOTIFIER_DELIVERY_MODE")
         consumer = KafkaConsumer(config)
     except BrokerError as exc:
         print(json.dumps({"status": "error", "error": str(exc)}))
         return 1
-    except KeyError as exc:
-        print(json.dumps({"status": "error", "error": f"missing {exc.args[0]}"}))
+    except (KeyError, SendError) as exc:
+        error = f"missing {exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
+        print(json.dumps({"status": "error", "error": error}))
         return 2
     try:
-        result = run(consumer, send, run_seconds=args.run_seconds)
+        result = run(consumer, send, enqueue=enqueue, run_seconds=args.run_seconds)
     finally:
         consumer.close()
     print(json.dumps(asdict(result)))

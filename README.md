@@ -27,6 +27,11 @@ the broker fails to confirm the exact position. See the spec for recovery steps.
 Production runs come from `.github/workflows/notify.yml`, dispatched hourly at :58 UTC by the
 platform-jobs-worker job `event-notifier`; heartbeat `event-notifier` on the uptime Worker.
 
+The workflow defaults to direct Telegram delivery. Set the repository variable
+`NOTIFIER_DELIVERY_MODE=outbox` after following the [rollout checks](specs/001-event-notifier/spec.md#outbox-rollout).
+Outbox mode commits Kafka offsets after Communication returns HTTP 202. The run counts those
+acknowledgements as `enqueued`. The Communication worker delivers to Telegram separately.
+
 To add a rule, add a branch to `render()` in `src/event_notifier/rules.py`, its event type to
 `TOPIC_TYPES` under the topic its producer writes to (an event alerts only when it arrives on
 that topic, so a publisher on another topic cannot forge it), a test in `tests/test_rules.py`,
