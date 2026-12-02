@@ -1,4 +1,5 @@
 import json
+from itertools import chain, repeat
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,7 +26,7 @@ def broker(monkeypatch):
         TopicPartition("data.ingest.v1", 0, 28),
     ]
     monkeypatch.setattr(confluent_kafka, "Consumer", Mock(return_value=client))
-    monkeypatch.setattr(consumer, "kafka_config_from_env", lambda: {})
+    monkeypatch.setattr(consumer, "kafka_config_from_env", dict)
     return client
 
 
@@ -96,17 +97,59 @@ def test_init_group_refuses_to_seed_when_a_topic_is_unavailable(broker, capsys):
     broker.close.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["partition-error", "exception"])
+@pytest.mark.parametrize("failure", ["partition-error", "exception", "wrong-offset"])
 def test_init_group_reports_commit_failure_without_broker_details(broker, capsys, failure):
     error = KafkaError(KafkaError._TIMED_OUT, "synthetic broker detail")
     if failure == "partition-error":
         broker.commit.return_value[1] = SimpleNamespace(
             topic="data.ingest.v1", partition=0, offset=28, error=error
         )
-    else:
+    elif failure == "exception":
         broker.commit.side_effect = KafkaException(error)
+    else:
+        broker.commit.return_value[1] = TopicPartition("data.ingest.v1", 0, 27)
 
     assert consumer.main(["init-group"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result == {"status": "error", "error": "group initialisation commit failed"}
     broker.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["absent", "partition-error", "exception", "wrong-offset"])
+def test_run_reports_unconfirmed_commit_without_broker_details(broker, failure):
+    topic = "data.ingest.v1"
+    message = Mock()
+    message.error.return_value = None
+    message.value.return_value = (
+        b'{"type":"intake.intake.failed","data":{"intake_key":"example","status":"failed"}}'
+    )
+    message.topic.return_value = topic
+    message.partition.return_value = 0
+    message.offset.return_value = 2
+    broker.poll.side_effect = chain([message], repeat(None))
+    error = KafkaError(KafkaError._TIMED_OUT, "synthetic broker detail")
+    if failure == "absent":
+        broker.commit.return_value = None
+    elif failure == "partition-error":
+        broker.commit.return_value = [SimpleNamespace(error=error)]
+    elif failure == "exception":
+        broker.commit.side_effect = KafkaException(error)
+    else:
+        broker.commit.return_value = [TopicPartition(topic, 0, 2)]
+
+    adapter = consumer.KafkaConsumer({})
+    broker.assignment.return_value = [TopicPartition(topic, 0)]
+    sent = []
+    result = consumer.run(adapter, sent.append, idle_seconds=0, clock=iter(range(30)).__next__)
+
+    assert (result.status, result.error, result.notified) == ("error", "commit failed", 1)
+    assert len(sent) == 1
+    broker.poll.assert_called_once()
+
+
+def test_run_reports_poll_exception_without_broker_details(broker):
+    broker.poll.side_effect = KafkaException(KafkaError(KafkaError._TIMED_OUT, "broker fixture"))
+    result = consumer.run(consumer.KafkaConsumer({}), Mock())
+
+    assert (result.status, result.error, result.seen) == ("error", "consume error", 0)
+    broker.commit.assert_not_called()

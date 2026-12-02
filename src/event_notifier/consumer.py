@@ -22,6 +22,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
+
 from event_notifier.rules import render
 
 TOPICS = ("commerce.events.v1", "data.ingest.v1")
@@ -139,40 +141,57 @@ class KafkaConsumer:
     def __init__(self, config: dict[str, Any], topics: tuple[str, ...] = TOPICS):
         from confluent_kafka import Consumer as _Consumer
 
-        self._assigned = False
         self._consumer: Any = _Consumer(
             {
                 **config,
                 "group.id": GROUP_ID,
                 "enable.auto.commit": False,
-                # A new group starts at the end: init-group pins it there before the first run.
-                "auto.offset.reset": "latest",
+                # init-group deliberately seeds the first offset for every partition.
+                "auto.offset.reset": "error",
             }
         )
-        self._consumer.subscribe(list(topics), on_assign=self._on_assign)
-
-    def _on_assign(self, _consumer: Any, partitions: list[Any]) -> None:
-        self._assigned = True
+        self._consumer.subscribe(list(topics))
 
     def assigned(self) -> bool:
-        return self._assigned
+        return bool(self._consumer.assignment())
 
     def poll(self, timeout: float) -> Message | None:
-        return self._consumer.poll(timeout)  # type: ignore[no-any-return]
+        try:
+            message: Message | None = self._consumer.poll(timeout)
+        except KafkaException:
+            raise BrokerError("consume error") from None
+        error = message.error() if message is not None else None
+        if error is not None and error.code() == KafkaError._AUTO_OFFSET_RESET:
+            raise BrokerError("consumer offset unavailable")
+        return message
 
     def commit(self, message: Message) -> None:
-        for part in self._consumer.commit(message=message, asynchronous=False) or []:
-            if part.error is not None:
-                raise BrokerError("commit failed")
+        expected = {(message.topic(), message.partition(), message.offset() + 1)}
+        try:
+            committed = self._consumer.commit(message=message, asynchronous=False)
+        except KafkaException:
+            raise BrokerError("commit failed") from None
+        if not _offsets_confirmed(expected, committed):
+            raise BrokerError("commit failed")
 
     def close(self) -> None:
         self._consumer.close()
 
 
+def _offsets_confirmed(
+    expected: set[tuple[str, int, int]], acknowledged: list[TopicPartition] | None
+) -> bool:
+    return (
+        acknowledged is not None
+        and len(acknowledged) == len(expected)
+        and all(part.error is None for part in acknowledged)
+        and {(part.topic, part.partition, part.offset) for part in acknowledged} == expected
+    )
+
+
 def init_group(config: dict[str, Any], topics: tuple[str, ...] = TOPICS) -> list[str]:
     """Seed a fresh group at topic ends and preserve any existing offsets."""
     from confluent_kafka import Consumer as _Consumer
-    from confluent_kafka import KafkaException, TopicPartition
 
     consumer = _Consumer({**config, "group.id": GROUP_ID, "enable.auto.commit": False})
     try:
@@ -201,7 +220,8 @@ def init_group(config: dict[str, Any], topics: tuple[str, ...] = TOPICS) -> list
             seeded = consumer.commit(offsets=ends, asynchronous=False)
         except KafkaException:
             raise BrokerError("group initialisation commit failed") from None
-        if not seeded or len(seeded) != len(ends) or any(p.error is not None for p in seeded):
+        expected = {(part.topic, part.partition, part.offset) for part in ends}
+        if not _offsets_confirmed(expected, seeded):
             raise BrokerError("group initialisation commit failed")
         return [f"{t.topic}[{t.partition}]@{t.offset}" for t in ends]
     except KafkaException:

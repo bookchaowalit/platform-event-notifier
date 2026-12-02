@@ -4,7 +4,8 @@ The first [ADR-0008](https://github.com/bookchaowalit/architecture-docs/blob/mai
 consumer that acts on events: consumer group `event-notifier` reads `commerce.events.v1` and
 `data.ingest.v1` on the Aiven Kafka service and sends a Telegram message for
 
-- `payment.intent.succeeded` (amount, provider, intent id), and
+- `payment.intent.succeeded` (amount, provider, intent id),
+- `credits.topup.mismatch` and `credits.topup.refunded` (payment reconciliation alerts), and
 - an intake that ends `failed` or `rejected` (key, domain/dataset, attempt, error code).
 
 Behaviour, guarantees and operations: [specs/001-event-notifier/spec.md](specs/001-event-notifier/spec.md).
@@ -19,7 +20,9 @@ NOTIFIER_TELEGRAM_BOT_TOKEN=… NOTIFIER_TELEGRAM_CHAT_ID=… .venv/bin/event-no
 ```
 
 `event-notifier init-group` pins a fresh group at the topic ends, leaves a fully committed group
-alone, and reports an error when only some partitions have committed offsets.
+alone, and reports an error when only some partitions have committed offsets. A scheduled run
+reports `consumer offset unavailable` for a missing or expired offset and `commit failed` if
+the broker fails to confirm the exact position. See the spec for recovery steps.
 
 Production runs come from `.github/workflows/notify.yml`, dispatched hourly at :58 UTC by the
 platform-jobs-worker job `event-notifier`; heartbeat `event-notifier` on the uptime Worker.
