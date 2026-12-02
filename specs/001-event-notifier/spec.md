@@ -22,9 +22,14 @@ counted as invalid and committed (it can never succeed); so is a matching event 
 ## Guarantees
 
 - Consumer group `event-notifier`, its own SASL user with READ on the two topics only.
-- At-least-once: the broker must acknowledge the next offset for the delivered record. A send
-  failure stops the run before its commit, so the next run retries it. A crash after delivery or
-  an uncertain commit can produce a duplicate on restart.
+- The broker must acknowledge the next offset after the selected delivery adapter acknowledges
+  the notification. A delivery failure stops the run before commit and the next run retries it.
+- Direct Telegram delivery is at-least-once. A crash after delivery or an uncertain commit can
+  produce a duplicate on restart.
+- In outbox mode, Communication acknowledges durable enqueue with HTTP 202. The idempotency key
+  binds topic, event type, envelope ID, and Telegram recipient. A republished envelope at another
+  offset reuses the same row. For older events without an envelope ID, the fallback key binds topic,
+  partition, offset, and recipient, so it covers replay at the original offset.
 - `event-notifier init-group` pins a fresh group at the topic ends. A scheduled run stops with
   `consumer offset unavailable` if a committed position is missing or outside the retained range.
 - Each run drains until 5 s idle or 240 s, then exits; a run that cannot join the group in 30 s fails.
@@ -42,6 +47,29 @@ counted as invalid and committed (it can never succeed); so is a matching event 
 - Public log: counts and an error class only. Secrets: Infisical `/aiven` (`KAFKA_EVENT_NOTIFIER_*`)
   and `/telegram` (`TELEGRAM_NOTI_*`), copied to repository secrets `NOTIFIER_*`.
 
+### Outbox rollout
+
+1. Register the Identity service client `event-notifier` with a dedicated actor and the workspace
+   drained by `communication-worker`. Restrict it to audience `communication-api` and scope
+   `messages:write`. Set `NOTIFIER_IDENTITY_ORIGIN` to the issuer's HTTPS origin,
+   `NOTIFIER_GATEWAY_ORIGIN` to the HTTPS gateway origin, and
+   `NOTIFIER_IDENTITY_PRIVATE_KEY_PEM` as a repository secret. The notifier uses OpenSSL to
+   sign the assertion and obtains one short-lived token for each run that needs it.
+2. Verify the Communication API and worker have a configured Telegram adapter for the intended
+   bot and workspace. Set `NOTIFIER_TELEGRAM_CHAT_ID` to a numeric chat ID. In staging, publish
+   one synthetic alert twice and verify one outbox row
+   and one provider attempt. Repeat with the HTTP response interrupted after enqueue and verify
+   that Kafka advances only when a retry gets 202. Confirm worker delivery alerting and that
+   the total delay meets the one-hour notification SLO. The current 30-minute worker cadence
+   can add delay after the hourly notifier.
+3. Enable `NOTIFIER_DELIVERY_MODE=outbox` after those checks. The notifier heartbeat then covers
+   consumption and enqueue. Use Communication's worker status to track delivery, especially
+   `uncertain`, `dead` and `suppressed` rows. `enqueued` counts acknowledged requests including
+   accepted replays. For HTTP 409, reconcile the stored job and the replay payload before
+   advancing the affected Kafka position.
+4. For rollback, pause notifier dispatch and reconcile pending or uncertain outbox rows and
+   committed Kafka positions before switching the variable to `telegram` and resuming.
+
 ## Tests
 
 `tests/test_rules.py` covers message rendering and `tests/test_consumer.py` covers the drain loop.
@@ -49,3 +77,5 @@ counted as invalid and committed (it can never succeed); so is a matching event 
 `tests/test_kafka_delivery.py` uses librdkafka's loopback test broker to read the committed position
 from a separate consumer, confirm that a failed delivery is retried, and verify that an uninitialised
 group reports its missing offsets. The test receives delivery attempts in memory.
+`tests/test_outbox.py` covers key stability, the HTTPS request contract, acknowledgement status,
+and the Identity assertion signature and scope.

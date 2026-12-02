@@ -5,6 +5,7 @@ import urllib.request
 import pytest
 
 from event_notifier import consumer as mod
+from event_notifier import delivery
 from event_notifier.consumer import SendError, kafka_config_from_env, run, telegram_sender
 
 
@@ -96,6 +97,81 @@ def test_send_failure_stops_before_commit():
     assert result.status == "error" and "URLError" in (result.error or "")
     assert fake.committed == [0]  # offset 1 is retried next run; 2 was never read
     assert result.seen == 2
+
+
+def test_outbox_reuses_identity_for_republished_envelope_and_keeps_old_records():
+    records = []
+    duplicate = event("payment.intent.succeeded", amount=250, currency="thb")
+    legacy = json.dumps({"type": "intake.intake.failed", "data": {"status": "failed"}}).encode()
+    fake = FakeConsumer([FakeMessage(duplicate, 8), FakeMessage(duplicate, 9), FakeMessage(legacy, 10)])
+    result = run(fake, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock())
+    assert result.status == "ok"
+    assert (result.enqueued, result.notified) == (3, 0)
+    assert records[0] == records[1]
+    assert records[0][0] == ("event", "data.ingest.v1", "payment.intent.succeeded", "e")
+    assert records[2][0] == ("kafka", "data.ingest.v1", 0, 10)
+    assert fake.committed == [8, 9, 10]
+
+
+def test_outbox_timeout_keeps_offset_and_uses_same_identity_on_retry():
+    records = []
+    first = FakeConsumer([FakeMessage(FAILED, 8)])
+
+    def accepted_then_disconnected(identity, text):
+        records.append((identity, text))
+        raise SendError("outbox request failed")
+
+    result = run(first, enqueue=accepted_then_disconnected, clock=Clock())
+    assert result.status == "error" and result.enqueued == 0
+    assert first.committed == []
+
+    replay = FakeConsumer([FakeMessage(FAILED, 8)])
+    result = run(replay, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock())
+    assert result.status == "ok" and result.enqueued == 1
+    assert records[0] == records[1]
+    assert replay.committed == [8]
+
+
+def test_outbox_mode_does_not_fall_back_to_telegram_when_configuration_is_missing(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(mod, "kafka_config_from_env", dict)
+    monkeypatch.setenv("NOTIFIER_DELIVERY_MODE", "outbox")
+    monkeypatch.setenv("NOTIFIER_TELEGRAM_BOT_TOKEN", "legacy-fixture")
+    monkeypatch.setenv("NOTIFIER_TELEGRAM_CHAT_ID", "-123")
+    monkeypatch.delenv("NOTIFIER_IDENTITY_ORIGIN", raising=False)
+    monkeypatch.setattr(mod, "KafkaConsumer", lambda *_: pytest.fail("Kafka must not be opened"))
+
+    assert mod.main(["run"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "missing NOTIFIER_IDENTITY_ORIGIN"
+
+
+def test_main_runs_outbox_delivery_when_enabled(monkeypatch, capsys):
+    fake = FakeConsumer([FakeMessage(FAILED, 8)])
+    monkeypatch.setattr(mod, "kafka_config_from_env", dict)
+    monkeypatch.setattr(mod, "KafkaConsumer", lambda config: fake)
+    monkeypatch.setattr(mod, "identity_token", lambda origin, key: lambda: "token-fixture")
+    monkeypatch.setenv("NOTIFIER_DELIVERY_MODE", "outbox")
+    monkeypatch.setenv("NOTIFIER_IDENTITY_ORIGIN", "https://identity.example.invalid")
+    monkeypatch.setenv("NOTIFIER_IDENTITY_PRIVATE_KEY_PEM", "private-key-fixture")
+    monkeypatch.setenv("NOTIFIER_GATEWAY_ORIGIN", "https://gateway.example.invalid")
+    monkeypatch.setenv("NOTIFIER_TELEGRAM_CHAT_ID", "-123")
+    monkeypatch.delenv("NOTIFIER_TELEGRAM_BOT_TOKEN", raising=False)
+    requests = []
+
+    class Accepted(io.BytesIO):
+        status = 202
+
+    def accept(request, timeout):
+        requests.append(request)
+        return Accepted()
+
+    monkeypatch.setattr(delivery._HTTP, "open", accept)
+    assert mod.main(["run", "--run-seconds", "0.1"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["enqueued"], result["notified"]) == (1, 0)
+    assert fake.committed == [8]
+    assert len(requests) == 1 and requests[0].get_header("Authorization") == "Bearer token-fixture"
 
 
 def test_consume_error_is_reported():
