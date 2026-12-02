@@ -100,7 +100,9 @@ def _assertion(endpoint: str, private_key: str) -> str:
         "exp": now + 120,
         "jti": str(uuid4()),
     }
-    content = _jwt_part(b'{"alg":"RS256","typ":"JWT"}') + b"." + _jwt_part(json.dumps(claims).encode())
+    content = (
+        _jwt_part(b'{"alg":"RS256","typ":"JWT"}') + b"." + _jwt_part(json.dumps(claims).encode())
+    )
     try:
         with NamedTemporaryFile() as key_file:
             key_file.write(private_key.encode())
@@ -133,13 +135,15 @@ def identity_token(origin: str, private_key: str) -> Callable[[], str]:
             return cached_token
         request = urllib.request.Request(
             endpoint,
-            data=urllib.parse.urlencode({
-                "grant_type": "client_credentials",
-                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-                "client_assertion": _assertion(endpoint, private_key),
-                "audience": "communication-api",
-                "scope": "messages:write",
-            }).encode(),
+            data=urllib.parse.urlencode(
+                {
+                    "grant_type": "client_credentials",
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": _assertion(endpoint, private_key),
+                    "audience": "communication-api",
+                    "scope": "messages:write",
+                }
+            ).encode(),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         try:

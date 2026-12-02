@@ -29,7 +29,10 @@ def test_outbox_queues_with_stable_key_and_only_the_rendered_message(monkeypatch
     event = ("event", "commerce.events.v1", "payment.intent.succeeded", "synthetic-id")
     send(event, "Rendered alert")
     send(event, "Rendered alert")
-    send(("event", "commerce.events.v1", "payment.intent.succeeded", "different-id"), "Rendered alert")
+    send(
+        ("event", "commerce.events.v1", "payment.intent.succeeded", "different-id"),
+        "Rendered alert",
+    )
     delivery.outbox_sender("https://gateway.example.invalid", "-456", lambda: "fixture")(
         event, "Rendered alert"
     )
@@ -38,7 +41,11 @@ def test_outbox_queues_with_stable_key_and_only_the_rendered_message(monkeypatch
     assert first.full_url == "https://gateway.example.invalid/v1/platform-communication/v1/messages"
     assert first.get_method() == "POST"
     assert first.get_header("Authorization") == "Bearer fixture"
-    assert json.loads(first.data) == {"channel": "telegram", "recipient": "-123", "body": "Rendered alert"}
+    assert json.loads(first.data) == {
+        "channel": "telegram",
+        "recipient": "-123",
+        "body": "Rendered alert",
+    }
     keys = [request.get_header("Idempotency-key") for request in requests]
     assert keys[0] == keys[1]
     assert len(set(keys)) == 3
@@ -88,11 +95,16 @@ def test_identity_token_is_scoped_and_signed_for_the_identity_endpoint(monkeypat
 
     def exchange(request, timeout):
         requests.append(request)
-        return HttpReply(200, json.dumps({
-            "access_token": f"scoped-fixture-{len(requests)}",
-            "token_type": "Bearer",
-            "expires_in": 600,
-        }).encode())
+        return HttpReply(
+            200,
+            json.dumps(
+                {
+                    "access_token": f"scoped-fixture-{len(requests)}",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                }
+            ).encode(),
+        )
 
     monkeypatch.setattr(delivery._HTTP, "open", exchange)
     token = delivery.identity_token("https://identity.example.invalid", private.decode())
@@ -105,7 +117,9 @@ def test_identity_token_is_scoped_and_signed_for_the_identity_endpoint(monkeypat
     assert fields["audience"] == ["communication-api"]
     assert fields["scope"] == ["messages:write"]
     assert fields["grant_type"] == ["client_credentials"]
-    assert fields["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
+    assert fields["client_assertion_type"] == [
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    ]
     header, payload, signature = fields["client_assertion"][0].split(".")
     assert json.loads(_b64decode(header))["alg"] == "RS256"
     claims = json.loads(_b64decode(payload))

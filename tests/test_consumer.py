@@ -1,6 +1,7 @@
 import io
 import json
 import urllib.request
+from functools import partial
 
 import pytest
 
@@ -112,8 +113,16 @@ def test_outbox_reuses_identity_for_republished_envelope_and_keeps_old_records()
     records = []
     duplicate = event("payment.intent.succeeded", amount=250, currency="thb")
     legacy = json.dumps({"type": "intake.intake.failed", "data": {"status": "failed"}}).encode()
-    fake = FakeConsumer([TopicMessage(duplicate, 8, "commerce.events.v1"), TopicMessage(duplicate, 9, "commerce.events.v1"), FakeMessage(legacy, 10)])
-    result = run(fake, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock())
+    fake = FakeConsumer(
+        [
+            TopicMessage(duplicate, 8, "commerce.events.v1"),
+            TopicMessage(duplicate, 9, "commerce.events.v1"),
+            FakeMessage(legacy, 10),
+        ]
+    )
+    result = run(
+        fake, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock()
+    )
     assert result.status == "ok"
     assert (result.enqueued, result.notified) == (3, 0)
     assert records[0] == records[1]
@@ -135,7 +144,9 @@ def test_outbox_timeout_keeps_offset_and_uses_same_identity_on_retry():
     assert first.committed == []
 
     replay = FakeConsumer([FakeMessage(FAILED, 8)])
-    result = run(replay, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock())
+    result = run(
+        replay, enqueue=lambda identity, text: records.append((identity, text)), clock=Clock()
+    )
     assert result.status == "ok" and result.enqueued == 1
     assert records[0] == records[1]
     assert replay.committed == [8]
@@ -159,6 +170,7 @@ def test_main_runs_outbox_delivery_when_enabled(monkeypatch, capsys):
     fake = FakeConsumer([FakeMessage(FAILED, 8)])
     monkeypatch.setattr(mod, "kafka_config_from_env", dict)
     monkeypatch.setattr(mod, "KafkaConsumer", lambda config: fake)
+    monkeypatch.setattr(mod, "run", partial(run, clock=Clock()))
     monkeypatch.setattr(mod, "identity_token", lambda origin, key: lambda: "token-fixture")
     monkeypatch.setenv("NOTIFIER_DELIVERY_MODE", "outbox")
     monkeypatch.setenv("NOTIFIER_IDENTITY_ORIGIN", "https://identity.example.invalid")
@@ -176,7 +188,7 @@ def test_main_runs_outbox_delivery_when_enabled(monkeypatch, capsys):
         return Accepted()
 
     monkeypatch.setattr(delivery._HTTP, "open", accept)
-    assert mod.main(["run", "--run-seconds", "0.1"]) == 0
+    assert mod.main(["run"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert (result["enqueued"], result["notified"]) == (1, 0)
     assert fake.committed == [8]
