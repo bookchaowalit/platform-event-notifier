@@ -1,9 +1,10 @@
+import io
 import json
 
 import pytest
 from confluent_kafka import OFFSET_INVALID, Consumer, Producer, TopicPartition
 
-from event_notifier import consumer
+from event_notifier import consumer, delivery
 
 
 def intake(state, key):
@@ -48,10 +49,12 @@ def broker():
     return config, publish, committed
 
 
-def drain(config, send):
+def drain(config, send=None, *, enqueue=None):
     adapter = consumer.KafkaConsumer(config)
     try:
-        return consumer.run(adapter, send, run_seconds=20, join_timeout=12, idle_seconds=0.1)
+        return consumer.run(
+            adapter, send, enqueue=enqueue, run_seconds=20, join_timeout=12, idle_seconds=0.1
+        )
     finally:
         adapter.close()
 
@@ -105,3 +108,45 @@ def test_failed_delivery_restarts_from_the_broker_committed_offset(broker):
     assert sent[0] == attempted[0]
     assert "next" in sent[1]
     assert committed(topic) == 5
+
+
+def test_outbox_offset_waits_for_the_matching_receipt(broker, monkeypatch):
+    config, publish, committed = broker
+    topic = consumer.TOPICS[1]
+    consumer.init_group(config)
+    publish(topic, intake("failed", "receipt-retry"))
+    assert committed(topic) == 1
+
+    class Accepted(io.BytesIO):
+        status = 202
+
+    requests = []
+    confirmed = False
+
+    def accept(request, timeout):
+        requests.append(request)
+        if not confirmed:
+            return Accepted()
+        return Accepted(
+            json.dumps(
+                {"id": "cbf72193-cf96-45ad-9081-1090f01d2783", **json.loads(request.data)}
+            ).encode()
+        )
+
+    monkeypatch.setattr(delivery._HTTP, "open", accept)
+    enqueue = delivery.outbox_sender("https://gateway.example.invalid", "-123", lambda: "fixture")
+
+    failed = drain(config, enqueue=enqueue)
+    assert (failed.status, failed.error, failed.enqueued, committed(topic)) == (
+        "error",
+        "outbox receipt invalid",
+        0,
+        1,
+    )
+
+    confirmed = True
+    retried = drain(config, enqueue=enqueue)
+    assert (retried.status, retried.enqueued) == ("ok", 1)
+    assert committed(topic) == 2
+    assert len(requests) == 2
+    assert requests[0].get_header("Idempotency-key") == requests[1].get_header("Idempotency-key")

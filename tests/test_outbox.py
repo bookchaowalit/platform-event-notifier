@@ -17,12 +17,19 @@ class HttpReply(io.BytesIO):
         self.status = status
 
 
+RECEIPT_ID = "cbf72193-cf96-45ad-9081-1090f01d2783"
+
+
 def test_outbox_queues_with_stable_key_and_only_the_rendered_message(monkeypatch):
     requests = []
 
     def accept(request, timeout):
         requests.append(request)
-        return HttpReply(202)
+        status = "delivered" if len(requests) == 2 else "queued"
+        return HttpReply(
+            202,
+            json.dumps({"id": RECEIPT_ID, "status": status, **json.loads(request.data)}).encode(),
+        )
 
     monkeypatch.setattr(delivery._HTTP, "open", accept)
     send = delivery.outbox_sender("https://gateway.example.invalid", "-123", lambda: "fixture")
@@ -67,6 +74,63 @@ def test_outbox_requires_202_and_redacts_response_details(monkeypatch, code):
     with pytest.raises(SendError) as error:
         send(("event", "commerce.events.v1", "payment.intent.succeeded", "synthetic-id"), "alert")
     assert str(error.value) == f"outbox rejected notification (HTTP {code})"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"malformed private fixture details",
+        b"[]",
+        b'{"channel":"telegram","recipient":"-123","body":"alert"}',
+        json.dumps(
+            {"id": "bad-id", "channel": "telegram", "recipient": "-123", "body": "alert"}
+        ).encode(),
+        json.dumps(
+            {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "channel": "telegram",
+                "recipient": "-123",
+                "body": "alert",
+            }
+        ).encode(),
+        json.dumps(
+            {"id": RECEIPT_ID, "channel": "email", "recipient": "-123", "body": "alert"}
+        ).encode(),
+        json.dumps(
+            {"id": RECEIPT_ID, "channel": "telegram", "recipient": "-456", "body": "alert"}
+        ).encode(),
+        json.dumps(
+            {"id": RECEIPT_ID, "channel": "telegram", "recipient": "-123", "body": "other"}
+        ).encode(),
+        json.dumps(
+            {
+                "id": RECEIPT_ID,
+                "channel": "telegram",
+                "recipient": "-123",
+                "body": "alert",
+                "extra": " " * 65_536,
+            }
+        ).encode(),
+    ],
+    ids=[
+        "empty",
+        "malformed",
+        "not-an-object",
+        "missing-id",
+        "invalid-id",
+        "nil-id",
+        "wrong-channel",
+        "wrong-recipient",
+        "wrong-body",
+        "oversized",
+    ],
+)
+def test_outbox_rejects_an_unconfirmed_202_without_logging_receipt(monkeypatch, body):
+    monkeypatch.setattr(delivery._HTTP, "open", lambda request, timeout: HttpReply(202, body))
+    send = delivery.outbox_sender("https://gateway.example.invalid", "-123", lambda: "fixture")
+    with pytest.raises(SendError, match="^outbox receipt invalid$"):
+        send(("event", "commerce.events.v1", "payment.intent.succeeded", "synthetic-id"), "alert")
 
 
 @pytest.mark.parametrize("origin", ["http://example.invalid", "https://a@b", "https://a/path"])
