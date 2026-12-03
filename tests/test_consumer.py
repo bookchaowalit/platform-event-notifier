@@ -172,7 +172,11 @@ def test_main_runs_outbox_delivery_when_enabled(monkeypatch, capsys):
 
     def accept(request, timeout):
         requests.append(request)
-        return Accepted()
+        return Accepted(
+            json.dumps(
+                {"id": "cbf72193-cf96-45ad-9081-1090f01d2783", **json.loads(request.data)}
+            ).encode()
+        )
 
     monkeypatch.setattr(delivery._HTTP, "open", accept)
     assert mod.main(["run"]) == 0

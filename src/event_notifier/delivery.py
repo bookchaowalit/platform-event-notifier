@@ -15,7 +15,7 @@ import urllib.request
 from collections.abc import Callable
 from tempfile import NamedTemporaryFile
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 EventIdentity = tuple[str | int, ...]
 Enqueue = Callable[[EventIdentity, str], None]
@@ -31,6 +31,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+# Communication caps the request at 32 KiB. Allow extra room for receipt metadata.
+_OUTBOX_RECEIPT_MAX_BYTES = 64 * 1024
 
 
 def _https_endpoint(origin: str, path: str, service: str) -> str:
@@ -51,6 +53,23 @@ def _https_endpoint(origin: str, path: str, service: str) -> str:
     except ValueError:
         pass
     raise SendError(f"invalid {service} origin")
+
+
+def _matches_outbox_receipt(payload: bytes, recipient: str, text: str) -> bool:
+    if len(payload) > _OUTBOX_RECEIPT_MAX_BYTES:
+        return False
+    try:
+        receipt = json.loads(payload)
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("id"), str):
+            return False
+        return (
+            UUID(receipt["id"]).int != 0
+            and receipt.get("channel") == "telegram"
+            and receipt.get("recipient") == recipient
+            and receipt.get("body") == text
+        )
+    except (ValueError, RecursionError):
+        return False
 
 
 def outbox_sender(gateway_origin: str, recipient: str, token: Callable[[], str]) -> Enqueue:
@@ -74,13 +93,17 @@ def outbox_sender(gateway_origin: str, recipient: str, token: Callable[[], str])
         try:
             with _HTTP.open(request, timeout=35) as response:
                 status = response.status
+                if status == 202:
+                    payload = response.read(_OUTBOX_RECEIPT_MAX_BYTES + 1)
+                    if not _matches_outbox_receipt(payload, recipient, text):
+                        raise SendError("outbox receipt invalid")
+                    return
         except urllib.error.HTTPError as exc:
             status = exc.code
             exc.close()
         except (OSError, http.client.HTTPException, ValueError):
             raise SendError("outbox request failed") from None
-        if status != 202:
-            raise SendError(f"outbox rejected notification (HTTP {status})")
+        raise SendError(f"outbox rejected notification (HTTP {status})")
 
     return enqueue
 

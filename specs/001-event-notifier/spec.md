@@ -26,10 +26,13 @@ counted as invalid and committed (it can never succeed); so is a matching event 
   the notification. A delivery failure stops the run before commit and the next run retries it.
 - Direct Telegram delivery is at-least-once. A crash after delivery or an uncertain commit can
   produce a duplicate on restart.
-- In outbox mode, Communication acknowledges durable enqueue with HTTP 202. The idempotency key
-  binds topic, event type, envelope ID, and Telegram recipient. A republished envelope at another
-  offset reuses the same row. For older events without an envelope ID, the fallback key binds topic,
-  partition, offset, and recipient, so it covers replay at the original offset.
+- In outbox mode, Communication acknowledges durable enqueue with HTTP 202 and a JSON receipt
+  containing the message UUID and the requested channel, recipient, and body. A missing or invalid
+  receipt leaves the offset available for retry with the same key. An accepted replay can return
+  a row whose delivery status has changed. The idempotency key binds topic, event type, envelope ID,
+  and Telegram recipient. A republished envelope at another offset reuses the same row. For older
+  events without an envelope ID, the fallback key binds topic, partition, offset, and recipient,
+  so it covers replay at the original offset.
 - `event-notifier init-group` pins a fresh group at the topic ends. A scheduled run stops with
   `consumer offset unavailable` if a committed position is missing or outside the retained range.
 - Each run drains until 5 s idle or 240 s, then exits; a run that cannot join the group in 30 s fails.
@@ -59,9 +62,9 @@ counted as invalid and committed (it can never succeed); so is a matching event 
    bot and workspace. Set `NOTIFIER_TELEGRAM_CHAT_ID` to a numeric chat ID. In staging, publish
    one synthetic alert twice and verify one outbox row
    and one provider attempt. Repeat with the HTTP response interrupted after enqueue and verify
-   that Kafka advances only when a retry gets 202. Confirm worker delivery alerting and that
-   the total delay meets the one-hour notification SLO. The current 30-minute worker cadence
-   can add delay after the hourly notifier.
+   that Kafka advances only when a retry gets HTTP 202 with a matching receipt. Confirm worker
+   delivery alerting and verify that the total delay meets the one-hour notification SLO.
+   The current 30-minute worker cadence can add delay after the hourly notifier.
 3. Enable `NOTIFIER_DELIVERY_MODE=outbox` after those checks. The notifier heartbeat then covers
    consumption and enqueue. Use Communication's worker status to track delivery, especially
    `uncertain`, `dead` and `suppressed` rows. `enqueued` counts acknowledged requests including
@@ -77,5 +80,5 @@ counted as invalid and committed (it can never succeed); so is a matching event 
 `tests/test_kafka_delivery.py` uses librdkafka's loopback test broker to read the committed position
 from a separate consumer, confirm that a failed delivery is retried, and verify that an uninitialised
 group reports its missing offsets. The test receives delivery attempts in memory.
-`tests/test_outbox.py` covers key stability, the HTTPS request contract, acknowledgement status,
+`tests/test_outbox.py` covers key stability, the HTTPS request and receipt contracts,
 and the Identity assertion signature and scope.
