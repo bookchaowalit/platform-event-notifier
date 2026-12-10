@@ -119,7 +119,8 @@ def _drain(
         text = None
         if isinstance(envelope, dict):
             try:
-                text = render(envelope)
+                # The broker's topic, not anything in the event, decides which rules apply.
+                text = render(envelope, topic=message.topic())
             except (KeyError, ValueError, TypeError, OverflowError):
                 envelope = None  # a malformed event can never succeed: count it, commit, move on
         if not isinstance(envelope, dict):

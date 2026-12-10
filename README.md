@@ -23,6 +23,7 @@ NOTIFIER_TELEGRAM_BOT_TOKEN=… NOTIFIER_TELEGRAM_CHAT_ID=… .venv/bin/event-no
 Production runs come from `.github/workflows/notify.yml`, dispatched hourly at :58 UTC by the
 platform-jobs-worker job `event-notifier`; heartbeat `event-notifier` on the uptime Worker.
 
-To add a rule, add a branch to `render()` in `src/event_notifier/rules.py`, a test in
-`tests/test_rules.py`, and, for a new topic, the topic to `TOPICS` plus a READ ACL for the
-`event-notifier` Kafka user.
+To add a rule, add a branch to `render()` in `src/event_notifier/rules.py`, its event type to
+`TOPIC_TYPES` under the topic its producer writes to (an event alerts only when it arrives on
+that topic, so a publisher on another topic cannot forge it), a test in `tests/test_rules.py`,
+and, for a new topic, the topic to `TOPICS` plus a READ ACL for the `event-notifier` Kafka user.

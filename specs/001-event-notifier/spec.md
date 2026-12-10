@@ -15,7 +15,7 @@ looking. The first consumer turns two kinds of events into a Telegram message.
 | `payment.intent.succeeded` | `commerce.events.v1` | 💰 amount (minor units → major; zero-decimal currencies as is), provider, intent id |
 | `intake.intake.failed`, `intake.intake.rejected` | `data.ingest.v1` | ⚠️ intake key, domain/dataset, attempt, error code |
 
-Every other event is read, counted as ignored and committed. A body that is not a JSON object is
+An event alerts only when it arrives on the topic in its row (`TOPIC_TYPES` in `rules.py`; `credits.topup.mismatch` and `credits.topup.refunded` from platform-credits also come on `commerce.events.v1`): the type is set by the publisher, so a payment or refund type on `data.ingest.v1` is ignored. Every other event is read, counted as ignored and committed. A body that is not a JSON object is
 counted as invalid and committed (it can never succeed); so is a matching event whose fields cannot be rendered (for example a payment without an amount), so one bad event never blocks the group.
 
 ## Guarantees
