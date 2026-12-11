@@ -28,6 +28,15 @@ class FakeMessage:
         return self._offset
 
 
+class TopicMessage(FakeMessage):
+    def __init__(self, value, offset, topic):
+        super().__init__(value, offset)
+        self._topic = topic
+
+    def topic(self):
+        return self._topic
+
+
 class FakeConsumer:
     def __init__(self, messages, assigned=True):
         self.messages = list(messages)
@@ -81,7 +90,7 @@ def test_notifies_matching_events_and_commits_every_offset():
 def test_malformed_matching_event_is_invalid_not_fatal():
     sent = []
     broken = event("payment.intent.succeeded", currency="thb")  # no amount
-    fake = FakeConsumer([FakeMessage(broken, 0), FakeMessage(FAILED, 1)])
+    fake = FakeConsumer([TopicMessage(broken, 0, "commerce.events.v1"), FakeMessage(FAILED, 1)])
     result = run(fake, sent.append, clock=Clock())
     assert (result.status, result.invalid, result.notified) == ("ok", 1, 1)
     assert fake.committed == [0, 1]
@@ -164,3 +173,15 @@ def test_main_reports_missing_settings(monkeypatch, capsys):
             monkeypatch.delenv(key)
     assert mod.main(["run"]) == 2
     assert json.loads(capsys.readouterr().out)["error"] == "missing NOTIFIER_KAFKA_BOOTSTRAP"
+
+
+def test_a_payment_event_on_the_intake_topic_sends_nothing():
+    payment = event("payment.intent.succeeded", amount=150000, currency="thb", provider="stripe")
+    sent = []
+    fake = FakeConsumer(
+        [TopicMessage(payment, 0, "data.ingest.v1"), TopicMessage(payment, 1, "commerce.events.v1")]
+    )
+    result = run(fake, sent.append, clock=Clock())
+    assert (result.seen, result.notified, result.ignored) == (2, 1, 1)
+    assert len(sent) == 1 and "Payment received" in sent[0]
+    assert fake.committed == [0, 1]

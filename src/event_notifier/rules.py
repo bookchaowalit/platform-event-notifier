@@ -16,6 +16,25 @@ ZERO_DECIMAL = {
 
 INTAKE_ALERT_STATUSES = {"failed", "rejected"}
 
+# Which event types each topic may carry. The type is chosen by whoever publishes the event, so
+# an event only alerts when it arrived on the topic its producer writes to: a publisher that
+# can write only data.ingest.v1 must never raise a payment or refund alert (spec "Behaviour").
+TOPIC_TYPES: dict[str, tuple[str, ...]] = {
+    "commerce.events.v1": (
+        "payment.intent.succeeded",
+        "credits.topup.mismatch",
+        "credits.topup.refunded",
+    ),
+    "data.ingest.v1": ("intake.intake.",),  # prefix: intake.intake.<status>
+}
+
+
+def allowed_on(topic: str, kind: str) -> bool:
+    """Whether events of type `kind` may come from `topic` (entries ending in "." are prefixes)."""
+    return any(
+        kind.startswith(t) if t.endswith(".") else kind == t for t in TOPIC_TYPES.get(topic, ())
+    )
+
 
 def money(amount: int, currency: str) -> str:
     code = currency.lower()
@@ -65,11 +84,12 @@ def _credits_refunded(data: dict[str, Any]) -> str:
     )
 
 
-def render(envelope: dict[str, Any]) -> str | None:
-    """The message for one envelope, or None when no rule wants it."""
+def render(envelope: dict[str, Any], *, topic: str) -> str | None:
+    """The message for one envelope read from `topic`, or None when no rule wants it (including
+    an event type that does not belong on that topic)."""
     kind = envelope.get("type")
     data = envelope.get("data")
-    if not isinstance(kind, str) or not isinstance(data, dict):
+    if not isinstance(kind, str) or not isinstance(data, dict) or not allowed_on(topic, kind):
         return None
     if kind == "payment.intent.succeeded":
         return _payment_succeeded(data)
