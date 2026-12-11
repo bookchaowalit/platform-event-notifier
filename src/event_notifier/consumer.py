@@ -1,9 +1,8 @@
 """Event notifier: the first ADR-0008 consumer that acts on events (SPEC-001).
 
-Reads commerce.events.v1 and data.ingest.v1 as consumer group `event-notifier`, sends one
-Telegram message per event a rule in rules.py wants, and commits each offset only after
-its message was sent (at-least-once: a crash between send and commit repeats one message).
-A send failure stops the run without committing, so the next run retries that event.
+Reads commerce.events.v1 and data.ingest.v1 as consumer group `event-notifier` and sends
+matching events to Telegram or queues them in the Communication outbox. It commits each
+offset after the selected delivery adapter acknowledges. A failure retries next run.
 
 Run by .github/workflows/notify.yml (jobs queue `event-notifier`). Public log: the result
 JSON holds counts and an error class only, never event content or broker detail.
@@ -22,6 +21,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
+
+from event_notifier.delivery import Enqueue, EventIdentity, SendError, identity_token, outbox_sender
 from event_notifier.rules import render
 
 TOPICS = ("commerce.events.v1", "data.ingest.v1")
@@ -47,11 +49,7 @@ class Consumer(Protocol):
 
 
 class BrokerError(RuntimeError):
-    """The broker could not be joined or read; the message is safe for a public log."""
-
-
-class SendError(RuntimeError):
-    """A notification was not delivered; the message is safe for a public log."""
+    """A broker operation failed; the message is safe for a public log."""
 
 
 @dataclass
@@ -62,12 +60,14 @@ class RunResult:
     invalid: int = 0
     status: str = "ok"
     error: str | None = None
+    enqueued: int = 0
 
 
 def run(
     consumer: Consumer,
-    send: Callable[[str], None],
+    send: Callable[[str], None] | None = None,
     *,
+    enqueue: Enqueue | None = None,
     run_seconds: float = RUN_SECONDS,
     idle_seconds: float = IDLE_SECONDS,
     join_timeout: float = JOIN_TIMEOUT_SECONDS,
@@ -77,9 +77,11 @@ def run(
 
     A broker or send failure ends the run with status "error" and the counts so far.
     """
+    if (send is None) == (enqueue is None):
+        raise ValueError("choose one notification delivery adapter")
     result = RunResult()
     try:
-        _drain(consumer, send, result, run_seconds, idle_seconds, join_timeout, clock)
+        _drain(consumer, send, enqueue, result, run_seconds, idle_seconds, join_timeout, clock)
     except (BrokerError, SendError) as exc:
         result.status, result.error = "error", str(exc)
     return result
@@ -87,7 +89,8 @@ def run(
 
 def _drain(
     consumer: Consumer,
-    send: Callable[[str], None],
+    send: Callable[[str], None] | None,
+    enqueue: Enqueue | None,
     result: RunResult,
     run_seconds: float,
     idle_seconds: float,
@@ -127,10 +130,21 @@ def _drain(
             result.invalid += 1
         elif text is None:
             result.ignored += 1
-        else:
-            send(text)  # SendError: stop before committing, retried next run
+        elif enqueue is not None:
+            enqueue(_event_identity(envelope, message), text)
+            result.enqueued += 1
+        elif send is not None:
+            send(text)
             result.notified += 1
         consumer.commit(message)
+
+
+def _event_identity(envelope: dict[str, Any], message: Message) -> EventIdentity:
+    event_id = envelope.get("id")
+    if isinstance(event_id, str) and event_id.strip():
+        return ("event", message.topic(), envelope["type"], event_id)
+    # Older envelopes without an ID can still deduplicate a retry at the same offset.
+    return ("kafka", message.topic(), message.partition(), message.offset())
 
 
 class KafkaConsumer:
@@ -139,62 +153,91 @@ class KafkaConsumer:
     def __init__(self, config: dict[str, Any], topics: tuple[str, ...] = TOPICS):
         from confluent_kafka import Consumer as _Consumer
 
-        self._assigned = False
         self._consumer: Any = _Consumer(
             {
                 **config,
                 "group.id": GROUP_ID,
                 "enable.auto.commit": False,
-                # A new group starts at the end: init-group pins it there before the first run.
-                "auto.offset.reset": "latest",
+                # init-group deliberately seeds the first offset for every partition.
+                "auto.offset.reset": "error",
             }
         )
-        self._consumer.subscribe(list(topics), on_assign=self._on_assign)
-
-    def _on_assign(self, _consumer: Any, partitions: list[Any]) -> None:
-        self._assigned = True
+        self._consumer.subscribe(list(topics))
 
     def assigned(self) -> bool:
-        return self._assigned
+        return bool(self._consumer.assignment())
 
     def poll(self, timeout: float) -> Message | None:
-        return self._consumer.poll(timeout)  # type: ignore[no-any-return]
+        try:
+            message: Message | None = self._consumer.poll(timeout)
+        except KafkaException:
+            raise BrokerError("consume error") from None
+        error = message.error() if message is not None else None
+        if error is not None and error.code() == KafkaError._AUTO_OFFSET_RESET:
+            raise BrokerError("consumer offset unavailable")
+        return message
 
     def commit(self, message: Message) -> None:
-        for part in self._consumer.commit(message=message, asynchronous=False) or []:
-            if part.error is not None:
-                raise BrokerError("commit failed")
+        expected = {(message.topic(), message.partition(), message.offset() + 1)}
+        try:
+            committed = self._consumer.commit(message=message, asynchronous=False)
+        except KafkaException:
+            raise BrokerError("commit failed") from None
+        if not _offsets_confirmed(expected, committed):
+            raise BrokerError("commit failed")
 
     def close(self) -> None:
         self._consumer.close()
 
 
-def init_group(config: dict[str, Any], topics: tuple[str, ...] = TOPICS) -> list[str]:
-    """Pin a new group at the current end of each topic, so it never replays old events.
+def _offsets_confirmed(
+    expected: set[tuple[str, int, int]], acknowledged: list[TopicPartition] | None
+) -> bool:
+    return (
+        acknowledged is not None
+        and len(acknowledged) == len(expected)
+        and all(part.error is None for part in acknowledged)
+        and {(part.topic, part.partition, part.offset) for part in acknowledged} == expected
+    )
 
-    No-op when the group already has commits. Without this, `latest` would skip events
-    produced between runs until the group's first commit.
-    """
+
+def init_group(config: dict[str, Any], topics: tuple[str, ...] = TOPICS) -> list[str]:
+    """Seed a fresh group at topic ends and preserve any existing offsets."""
     from confluent_kafka import Consumer as _Consumer
-    from confluent_kafka import TopicPartition
 
     consumer = _Consumer({**config, "group.id": GROUP_ID, "enable.auto.commit": False})
     try:
-        ends = []
+        partitions: list[TopicPartition] = []
         for topic in topics:
-            meta = consumer.list_topics(topic, timeout=15).topics[topic]
-            for partition in meta.partitions:
-                _low, high = consumer.get_watermark_offsets(
-                    TopicPartition(topic, partition), timeout=15
-                )
-                ends.append(TopicPartition(topic, partition, high))
-        committed = consumer.committed(
-            [TopicPartition(t.topic, t.partition) for t in ends], timeout=15
-        )
-        if any(t.offset >= 0 for t in committed):
+            meta = consumer.list_topics(topic, timeout=15).topics.get(topic)
+            if meta is None or meta.error is not None or not meta.partitions:
+                raise BrokerError("group initialisation topic lookup failed")
+            partitions.extend(TopicPartition(topic, partition) for partition in meta.partitions)
+        if not partitions:
+            raise BrokerError("group initialisation found no partitions")
+        committed = consumer.committed(partitions, timeout=15)
+        if len(committed) != len(partitions) or any(p.error is not None for p in committed):
+            raise BrokerError("group initialisation offset lookup failed")
+        has_offset = [p.offset >= 0 for p in committed]
+        if all(has_offset):
             return ["already initialised"]
-        consumer.commit(offsets=ends, asynchronous=False)
+        if any(has_offset):
+            raise BrokerError("consumer group partially initialised")
+
+        ends = []
+        for partition in partitions:
+            _low, high = consumer.get_watermark_offsets(partition, timeout=15)
+            ends.append(TopicPartition(partition.topic, partition.partition, high))
+        try:
+            seeded = consumer.commit(offsets=ends, asynchronous=False)
+        except KafkaException:
+            raise BrokerError("group initialisation commit failed") from None
+        expected = {(part.topic, part.partition, part.offset) for part in ends}
+        if not _offsets_confirmed(expected, seeded):
+            raise BrokerError("group initialisation commit failed")
         return [f"{t.topic}[{t.partition}]@{t.offset}" for t in ends]
+    except KafkaException:
+        raise BrokerError("group initialisation offset lookup failed") from None
     finally:
         consumer.close()
 
@@ -240,15 +283,34 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init-group":
             print(json.dumps({"status": "ok", "positions": init_group(config)}))
             return 0
-        send = telegram_sender(
-            os.environ["NOTIFIER_TELEGRAM_BOT_TOKEN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"]
-        )
+        mode = os.environ.get("NOTIFIER_DELIVERY_MODE") or "telegram"
+        send, enqueue = None, None
+        if mode == "telegram":
+            send = telegram_sender(
+                os.environ["NOTIFIER_TELEGRAM_BOT_TOKEN"], os.environ["NOTIFIER_TELEGRAM_CHAT_ID"]
+            )
+        elif mode == "outbox":
+            token = identity_token(
+                os.environ["NOTIFIER_IDENTITY_ORIGIN"],
+                os.environ["NOTIFIER_IDENTITY_PRIVATE_KEY_PEM"],
+            )
+            enqueue = outbox_sender(
+                os.environ["NOTIFIER_GATEWAY_ORIGIN"],
+                os.environ["NOTIFIER_TELEGRAM_CHAT_ID"],
+                token,
+            )
+        else:
+            raise SendError("invalid NOTIFIER_DELIVERY_MODE")
         consumer = KafkaConsumer(config)
-    except KeyError as exc:
-        print(json.dumps({"status": "error", "error": f"missing {exc.args[0]}"}))
+    except BrokerError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        return 1
+    except (KeyError, SendError) as exc:
+        error = f"missing {exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
+        print(json.dumps({"status": "error", "error": error}))
         return 2
     try:
-        result = run(consumer, send, run_seconds=args.run_seconds)
+        result = run(consumer, send, enqueue=enqueue, run_seconds=args.run_seconds)
     finally:
         consumer.close()
     print(json.dumps(asdict(result)))
