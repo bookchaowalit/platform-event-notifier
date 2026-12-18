@@ -26,6 +26,7 @@ the broker fails to confirm the exact position. See the spec for recovery steps.
 
 Production runs come from `.github/workflows/notify.yml`, dispatched hourly at :58 UTC by the
 platform-jobs-worker job `event-notifier`; heartbeat `event-notifier` on the uptime Worker.
+Set `SENTRY_DSN` to also report each error that ends a run to Sentry; unset, nothing is sent.
 
 The workflow defaults to direct Telegram delivery. Set the repository variable
 `NOTIFIER_DELIVERY_MODE=outbox` after following the [rollout checks](specs/001-event-notifier/spec.md#outbox-rollout).

@@ -43,6 +43,8 @@ counted as invalid and committed (it can never succeed); so is a matching event 
   the intake :53 and knowledge :55 relays). End-to-end latency is up to one hour, bounded by the
   hourly relays.
 - Heartbeat `event-notifier` (3 h) on the uptime Worker alerts on a failed or missing run.
+- Optional error reports: repository secret `SENTRY_DSN` (Sentry project `platform-event-notifier`).
+  Each error that ends a run is captured and flushed before exit; empty = off (`src/event_notifier/_sentry.py`).
 - For `consumer offset unavailable`, compare the group's committed positions with each affected
   partition's low and high watermarks. Use `init-group` for a verified new group only. For an
   existing group, agree on a bounded replay or a documented gap with the data owner before changing

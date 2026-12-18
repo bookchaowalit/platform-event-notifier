@@ -3,7 +3,7 @@ name = "platform-event-notifier"
 version = "0.1.0"
 description = "ADR-0008 consumer: Telegram notifications for selected domain events"
 requires-python = ">=3.12"
-dependencies = ["confluent-kafka>=2.16,<3"]
+dependencies = ["confluent-kafka>=2.16,<3", "sentry-sdk>=2.72,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=7", "mypy>=2.4"]
