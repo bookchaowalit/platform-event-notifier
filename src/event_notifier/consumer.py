@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
+from event_notifier._sentry import capture, init_sentry
 from event_notifier.delivery import Enqueue, EventIdentity, SendError, identity_token, outbox_sender
 from event_notifier.rules import render
 
@@ -83,6 +84,7 @@ def run(
     try:
         _drain(consumer, send, enqueue, result, run_seconds, idle_seconds, join_timeout, clock)
     except (BrokerError, SendError) as exc:
+        capture(exc)
         result.status, result.error = "error", str(exc)
     return result
 
@@ -274,6 +276,16 @@ def kafka_config_from_env(environ: Mapping[str, str] = os.environ) -> dict[str, 
 
 
 def main(argv: list[str] | None = None) -> int:
+    init_sentry()
+    try:
+        return _main(argv)
+    except Exception as exc:
+        # An unexpected error still ends the run with a traceback; report it first.
+        capture(exc)
+        raise
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="event-notifier", description=__doc__)
     parser.add_argument("command", choices=["run", "init-group"])
     parser.add_argument("--run-seconds", type=float, default=RUN_SECONDS)
@@ -303,9 +315,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SendError("invalid NOTIFIER_DELIVERY_MODE")
         consumer = KafkaConsumer(config)
     except BrokerError as exc:
+        capture(exc)
         print(json.dumps({"status": "error", "error": str(exc)}))
         return 1
     except (KeyError, SendError) as exc:
+        capture(exc)
         error = f"missing {exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
         print(json.dumps({"status": "error", "error": error}))
         return 2

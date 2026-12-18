@@ -35,12 +35,17 @@ invalid and committed so processing can continue. [Event rules](src/event_notifi
   default drain stops after five seconds of idle polls or a 240-second processing budget. A run fails
   if it cannot join the group within 30 seconds. Relay delays, backlog and retries can carry delivery
   into later runs. The uptime Worker monitors the `event-notifier` heartbeat with a three-hour window.
+- When the `SENTRY_DSN` repository secret is set, every error that ends a run is also reported to the
+  private Sentry project `platform-event-notifier` (errors only, no tracing). An empty secret turns it off.
 
 ## Data and access boundaries
 
 - The dedicated Kafka SASL account has read access to the two subscribed topics. GitHub Actions
   receives Kafka and Telegram configuration through `NOTIFIER_*` repository secrets managed from
   Infisical. The heartbeat step uses a separate repository secret.
+- Sentry reports carry the error class, the scrubbed message and the stack trace only: no local
+  variables, no HTTP breadcrumb data (the Telegram URL holds the bot token), no log records, and
+  passwords, bearer tokens, bot tokens and JWTs are scrubbed from messages before sending.
 - Telegram receives the selected fields shown above. Its chat membership defines who can read the
   alert details. The public workflow reports counts and safe status or error summaries. It keeps
   event bodies, broker details and stderr out of the public log.

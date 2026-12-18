@@ -55,6 +55,8 @@ jobs:
           NOTIFIER_IDENTITY_PRIVATE_KEY_PEM: ${{ vars.NOTIFIER_DELIVERY_MODE == 'outbox' && secrets.NOTIFIER_IDENTITY_PRIVATE_KEY_PEM || '' }}
           NOTIFIER_TELEGRAM_BOT_TOKEN: ${{ vars.NOTIFIER_DELIVERY_MODE != 'outbox' && secrets.NOTIFIER_TELEGRAM_BOT_TOKEN || '' }}
           NOTIFIER_TELEGRAM_CHAT_ID: ${{ secrets.NOTIFIER_TELEGRAM_CHAT_ID }}
+          # Error reports to Sentry project platform-event-notifier; empty = off.
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: |
           set +e
           .venv/bin/event-notifier run > "$RUNNER_TEMP/notify.json" 2> "$RUNNER_TEMP/notify.err"
