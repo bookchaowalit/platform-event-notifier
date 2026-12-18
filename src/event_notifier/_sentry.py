@@ -9,6 +9,9 @@ Nothing sensitive leaves the process: errors only (no tracing), no stack-frame l
 (the Telegram URL holds the token), no log records, and every message is scrubbed of URL
 passwords, bearer tokens, Telegram bot tokens and JWTs before it is sent. Messages go to stderr,
 never stdout: stdout is the run's public JSON result.
+
+Reporting never changes a run: a bad SENTRY_DSN or a failing SDK turns it off with one stderr
+line, and capture() swallows its own errors, so exit codes and the JSON result stay the same.
 """
 
 from __future__ import annotations
@@ -76,11 +79,18 @@ def _enabled() -> bool:
 def init_sentry() -> None:
     if not _enabled():
         return
+    try:
+        _init(os.environ["SENTRY_DSN"].strip())
+    except Exception as exc:  # noqa: BLE001 - a bad DSN or SDK must never change the run
+        print(f"sentry: disabled ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+
+def _init(dsn: str) -> None:
     import sentry_sdk
     from sentry_sdk.integrations.logging import LoggingIntegration
 
     sentry_sdk.init(
-        dsn=os.environ["SENTRY_DSN"].strip(),
+        dsn=dsn,
         environment=os.environ.get("SENTRY_ENVIRONMENT", "production"),
         release=os.environ.get("SENTRY_RELEASE") or os.environ.get("GITHUB_SHA") or None,
         # None (not 0.0) disables tracing completely.
@@ -101,7 +111,10 @@ def capture(exc: BaseException) -> None:
     """Report an exception that ends a run and flush it before the process exits."""
     if not _enabled():
         return
-    import sentry_sdk
+    try:
+        import sentry_sdk
 
-    sentry_sdk.capture_exception(exc)
-    sentry_sdk.flush(5)
+        sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush(5)
+    except Exception:  # noqa: BLE001, S110 - reporting must never change the run's outcome
+        pass

@@ -1,3 +1,4 @@
+import json
 import sys
 
 import pytest
@@ -180,3 +181,66 @@ def test_scrub_event_log_entries():
     assert out["request"] == {}
     assert token not in str(out)
     assert _sentry._scrub_event({"logentry": {}}, {})["logentry"] == {}
+
+
+def test_malformed_dsn_is_disabled_not_fatal(monkeypatch, capsys):
+    monkeypatch.setenv("SENTRY_DSN", "not-a-dsn")
+    _sentry.init_sentry()  # must not raise
+    err = capsys.readouterr().err
+    assert "sentry: disabled (" in err
+    assert "not-a-dsn" not in err
+
+
+def test_main_with_malformed_dsn_keeps_exit_code_and_json(monkeypatch, capsys):
+    monkeypatch.delenv("NOTIFIER_KAFKA_BOOTSTRAP", raising=False)
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    assert mod.main(["run"]) == 2
+    baseline = capsys.readouterr().out
+    monkeypatch.setenv("SENTRY_DSN", "not-a-dsn")
+    assert mod.main(["run"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == baseline
+    assert json.loads(captured.out) == {
+        "status": "error",
+        "error": "missing NOTIFIER_KAFKA_BOOTSTRAP",
+    }
+    assert "sentry: disabled (" in captured.err
+
+
+def test_main_with_malformed_dsn_runs_a_successful_job(monkeypatch, capsys):
+    monkeypatch.setenv("SENTRY_DSN", "not-a-dsn")
+    monkeypatch.setattr(mod, "kafka_config_from_env", lambda environ=None: {})
+    monkeypatch.setattr(mod, "telegram_sender", lambda token, chat: lambda text: None)
+    monkeypatch.setenv("NOTIFIER_TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("NOTIFIER_TELEGRAM_CHAT_ID", "c")
+    monkeypatch.delenv("NOTIFIER_DELIVERY_MODE", raising=False)
+
+    class Idle:
+        def __init__(self, config):
+            pass
+
+        def poll(self, timeout):
+            return None
+
+        def assigned(self):
+            return True
+
+        def commit(self, message):
+            raise AssertionError
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mod, "KafkaConsumer", Idle)
+    assert mod.main(["run", "--run-seconds", "0"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+
+def test_capture_failure_does_not_change_the_run(monkeypatch, fake_sdk):
+    monkeypatch.setenv("SENTRY_DSN", DSN)
+
+    def broken(e):
+        raise RuntimeError("transport down")
+
+    monkeypatch.setattr(sentry_sdk, "capture_exception", broken)
+    _sentry.capture(ValueError("x"))  # must not raise
