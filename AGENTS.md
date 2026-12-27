@@ -19,5 +19,12 @@ uvx ruff@0.17.1 check .  # lint
 uv run --no-sync python -m pytest -q  # test
 ```
 
+The repository's own CI jobs run:
+
+```bash
+python -m pip install --disable-pip-version-check uv==0.13.13
+uv sync --frozen --no-dev
+```
+
 The file layout, script names and formatters follow the shared
 [repository standard](https://github.com/bookchaowalit/platform-ci-workflows/blob/main/standard/README.md).
