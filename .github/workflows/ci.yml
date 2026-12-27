@@ -16,11 +16,11 @@ concurrency:
 
 jobs:
   python:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@87dc5e1c7e0416886a6371d5a101bb2ccba38edd # v1.1.1
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@5c296707d9640b8610bf9c3bb8b0068132bdc4ef # v1.8.2
     with:
       python-version: "3.12"
       # Ratchet: measured 93% with the outbox tests (threshold = measured - 2).
       coverage-threshold: "91"
 
   security:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@493a7f5c322219e61245cf17f1fa34de2c35a22b # v1.6.6
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@5c296707d9640b8610bf9c3bb8b0068132bdc4ef # v1.8.2
